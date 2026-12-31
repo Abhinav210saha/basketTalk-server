@@ -58,6 +58,12 @@ const normalizeCollectionMode = (value = "") => {
   return ["cash", "online"].includes(mode) ? mode : "";
 };
 
+const serializeOrderForRole = (order, role) => {
+  const serialized = order?.toObject ? order.toObject() : { ...order };
+  if (role === "rider") delete serialized.deliveryOtp;
+  return serialized;
+};
+
 const buildRouteMapUrl = ({ originLat, originLng, destLat, destLng }) => {
   if ([originLat, originLng, destLat, destLng].some((v) => v === null)) return "";
   return `https://www.google.com/maps/dir/?api=1&origin=${originLat},${originLng}&destination=${destLat},${destLng}&travelmode=driving`;
@@ -436,6 +442,14 @@ const buildOrderPayload = ({
   deliverySlot: deliveryType === "scheduled" ? "Scheduled" : deliverySlot || "ASAP"
 });
 
+const ensureStoreSupportsPaymentMethod = (store, paymentMethod) => {
+  const configuredMode = store.paymentMode || "both";
+  if (configuredMode !== "both" && configuredMode !== paymentMethod) {
+    const label = paymentMethod === "cod" ? "Cash on Delivery" : "Online payment";
+    throw new ApiError(400, `${label} is not available for this store`);
+  }
+};
+
 const calculateDeliveryFee = (itemTotal = 0) =>
   Number(itemTotal) >= FREE_DELIVERY_THRESHOLD ? 0 : STANDARD_DELIVERY_FEE;
 
@@ -463,6 +477,7 @@ export const createOrder = asyncHandler(async (req, res) => {
   validateDelivery({ deliveryType, scheduledFor });
 
   const store = await resolveOrderStore({ storeId, pincode });
+  ensureStoreSupportsPaymentMethod(store, "cod");
   const { lineItems, stockOps, total: itemTotal } = await prepareOrderInventoryItems({ items, storeId: store._id });
   const deliveryFee = calculateDeliveryFee(itemTotal);
   const total = Number(itemTotal) + Number(deliveryFee);
@@ -520,6 +535,7 @@ export const createRazorpayOrder = asyncHandler(async (req, res) => {
   validateDelivery({ deliveryType, scheduledFor });
 
   const store = await resolveOrderStore({ storeId, pincode });
+  ensureStoreSupportsPaymentMethod(store, "online");
   const { total: itemTotal } = await prepareOrderInventoryItems({ items, storeId: store._id });
   const deliveryFee = calculateDeliveryFee(itemTotal);
   const total = Number(itemTotal) + Number(deliveryFee);
@@ -668,7 +684,7 @@ export const allOrders = asyncHandler(async (req, res) => {
     .sort({ createdAt: -1 });
 
   const withWhatsApp = orders.map((order) => ({
-    ...order.toObject(),
+    ...serializeOrderForRole(order, req.user?.role),
     adminWhatsAppUrl: buildWhatsAppUrl(order, order.user?.name || "Customer")
   }));
 
@@ -772,7 +788,7 @@ export const confirmOrderDeliveryWithOtp = asyncHandler(async (req, res) => {
     throw new ApiError(400, "Cancelled order cannot be delivered");
   }
   if (String(order.status || "").toLowerCase() === "delivered") {
-    return res.json({ message: "Order already delivered", order });
+    return res.json({ message: "Order already delivered", order: serializeOrderForRole(order, req.user?.role) });
   }
   if (!order.deliveryOtp || String(order.deliveryOtp) !== providedOtp) {
     throw new ApiError(400, "Invalid OTP");
@@ -804,7 +820,7 @@ export const confirmOrderDeliveryWithOtp = asyncHandler(async (req, res) => {
 
   res.json({
     message: "Delivery confirmed successfully",
-    order
+    order: serializeOrderForRole(order, req.user?.role)
   });
 });
 
@@ -927,7 +943,7 @@ export const createCodPaymentLink = asyncHandler(async (req, res) => {
         url: order.codPaymentLinkUrl,
         qrImageUrl: order.codPaymentQrImageUrl
       },
-      order
+      order: serializeOrderForRole(order, req.user?.role)
     });
   }
 
@@ -947,7 +963,7 @@ export const createCodPaymentLink = asyncHandler(async (req, res) => {
       url: order.codPaymentLinkUrl,
       qrImageUrl: order.codPaymentQrImageUrl
     },
-    order
+    order: serializeOrderForRole(order, req.user?.role)
   });
 });
 

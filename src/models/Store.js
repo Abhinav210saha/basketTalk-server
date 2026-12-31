@@ -13,6 +13,7 @@ const storeSchema = new mongoose.Schema(
       coordinates: { type: [Number], default: [0, 0] }
     },
     deliveryRadius: { type: Number, default: 8, min: 1 },
+    paymentMode: { type: String, enum: ["both", "cod", "online"], default: "both" },
     isActive: { type: Boolean, default: true }
   },
   { timestamps: true }

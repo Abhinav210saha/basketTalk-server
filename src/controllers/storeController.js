@@ -19,6 +19,7 @@ const toStorePayload = (body = {}) => ({
   latitude: toNumber(body.latitude, null),
   longitude: toNumber(body.longitude, null),
   deliveryRadius: Math.max(1, toNumber(body.deliveryRadius, 8)),
+  paymentMode: body.paymentMode === undefined ? undefined : String(body.paymentMode || "").trim().toLowerCase(),
   isActive: body.isActive !== undefined ? Boolean(body.isActive) : true
 });
 
@@ -63,6 +64,9 @@ export const createStore = asyncHandler(async (req, res) => {
     throw new ApiError(400, "storeName, city and state are required");
   }
   if (payload.pincode.length !== 6) throw new ApiError(400, "Valid pincode is required");
+  if (payload.paymentMode !== undefined && !["both", "cod", "online"].includes(payload.paymentMode)) {
+    throw new ApiError(400, "paymentMode must be both, cod, or online");
+  }
   if (payload.latitude === null || payload.longitude === null) {
     throw new ApiError(400, "Valid latitude and longitude are required");
   }
@@ -106,6 +110,10 @@ export const updateStore = asyncHandler(async (req, res) => {
   const store = await Store.findById(req.params.id);
   if (!store) throw new ApiError(404, "Store not found");
 
+  if (payload.paymentMode !== undefined && !["both", "cod", "online"].includes(payload.paymentMode)) {
+    throw new ApiError(400, "paymentMode must be both, cod, or online");
+  }
+
   Object.assign(store, {
     storeName: payload.storeName || store.storeName,
     city: payload.city || store.city,
@@ -114,6 +122,7 @@ export const updateStore = asyncHandler(async (req, res) => {
     latitude: payload.latitude !== null ? payload.latitude : store.latitude,
     longitude: payload.longitude !== null ? payload.longitude : store.longitude,
     deliveryRadius: Number.isFinite(payload.deliveryRadius) ? payload.deliveryRadius : store.deliveryRadius,
+    paymentMode: payload.paymentMode === undefined ? (store.paymentMode || "both") : payload.paymentMode,
     isActive: req.body.isActive === undefined ? store.isActive : Boolean(req.body.isActive)
   });
 

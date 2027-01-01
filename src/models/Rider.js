@@ -12,7 +12,9 @@ const riderSchema = new mongoose.Schema(
     phone: { type: String, required: true, trim: true },
     username: { type: String, required: true, unique: true, trim: true, lowercase: true },
     password: { type: String, required: true },
-    isActive: { type: Boolean, default: true, index: true }
+    isActive: { type: Boolean, default: true, index: true },
+    isOnline: { type: Boolean, default: false, index: true },
+    lastSeenAt: { type: Date, default: null }
   },
   { timestamps: true }
 );

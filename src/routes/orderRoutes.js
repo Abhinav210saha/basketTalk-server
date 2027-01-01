@@ -9,6 +9,7 @@ import {
   getOrderTrackingMeta,
   myOrders,
   riderCollectionSummary,
+  respondToOrderAssignment,
   submitOrderRatings,
   storeSalesAnalytics,
   updateOrderPaymentStatus,
@@ -31,6 +32,7 @@ router.get("/", protect, adminStoreOrRider, allOrders);
 router.put("/:id/status", protect, adminStoreOrRider, updateOrderStatus);
 router.put("/:id/payment-status", protect, adminOrStoreManager, updateOrderPaymentStatus);
 router.put("/:id/assign-rider", protect, adminOrStoreManager, assignOrderRider);
+router.post("/:id/assignment-response", protect, riderOnly, respondToOrderAssignment);
 router.post("/:id/confirm-delivery", protect, riderOnly, confirmOrderDeliveryWithOtp);
 router.post("/:id/cod-payment-link", protect, adminStoreOrRider, createCodPaymentLink);
 

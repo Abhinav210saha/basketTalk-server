@@ -20,6 +20,10 @@ const userSchema = new mongoose.Schema(
     email: { type: String, required: true, unique: true, lowercase: true },
     phone: { type: String, unique: true, sparse: true },
     password: { type: String, required: true },
+    deletedAt: { type: Date, default: null, index: true },
+    passwordResetTokenHash: { type: String, default: "", select: false },
+    passwordResetExpiresAt: { type: Date, default: null, select: false },
+    passwordResetRequestedAt: { type: Date, default: null, select: false },
     role: { type: String, enum: ["customer", "admin"], default: "customer" },
     locationPincode: { type: String, default: "" },
     addresses: { type: [addressSchema], default: [] }

@@ -47,6 +47,15 @@ const orderSchema = new mongoose.Schema(
     deliveredAt: { type: Date, default: null },
     assignedRider: { type: mongoose.Schema.Types.ObjectId, ref: "Rider", default: null },
     assignedAt: { type: Date, default: null },
+    assignmentStatus: {
+      type: String,
+      enum: ["none", "pending", "accepted", "rejected", "expired"],
+      default: "none",
+      index: true
+    },
+    assignmentResponseDeadline: { type: Date, default: null },
+    assignmentResponseAt: { type: Date, default: null },
+    assignmentAttempt: { type: Number, default: 0 },
     codPaymentLinkId: { type: String, default: "" },
     codPaymentLinkUrl: { type: String, default: "" },
     codPaymentQrImageUrl: { type: String, default: "" },

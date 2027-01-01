@@ -669,28 +669,53 @@ export const myOrders = asyncHandler(async (req, res) => {
 });
 
 export const allOrders = asyncHandler(async (req, res) => {
+  const role = req.user?.role;
+  const now = new Date();
+  const expiredAssignments = {
+    assignmentStatus: "pending",
+    assignmentResponseDeadline: { $lte: now }
+  };
+
+  if (role === "store_manager") {
+    expiredAssignments.store = req.storeManager?.storeId?._id || req.user.storeId;
+  }
+  if (role === "rider") {
+    expiredAssignments.assignedRider = req.rider?._id || req.user._id;
+  }
+
+  await Order.updateMany(expiredAssignments, {
+    $set: {
+      assignmentStatus: "expired",
+      assignmentResponseAt: now,
+      assignmentResponseDeadline: null
+    }
+  });
+
   const query = {};
-  if (req.user?.role === "store_manager") {
+  if (role === "store_manager") {
     query.store = req.storeManager?.storeId?._id || req.user.storeId;
   }
-  if (req.user?.role === "rider") {
+  if (role === "rider") {
     query.assignedRider = req.rider?._id || req.user._id;
+    query.$or = [
+      { assignmentStatus: { $in: ["pending", "accepted"] } },
+      { assignmentStatus: { $exists: false }, status: { $in: ["out_for_delivery", "shipped"] } }
+    ];
   }
 
   const orders = await Order.find(query)
     .populate("user", "name email")
     .populate("store", "storeName city pincode")
-    .populate("assignedRider", "name phone username")
+    .populate("assignedRider", "name phone username isOnline lastSeenAt")
     .sort({ createdAt: -1 });
 
   const withWhatsApp = orders.map((order) => ({
-    ...serializeOrderForRole(order, req.user?.role),
+    ...serializeOrderForRole(order, role),
     adminWhatsAppUrl: buildWhatsAppUrl(order, order.user?.name || "Customer")
   }));
 
   res.json(withWhatsApp);
 });
-
 export const updateOrderStatus = asyncHandler(async (req, res) => {
   const existing = await Order.findById(req.params.id).select("store assignedRider status");
   if (!existing) throw new ApiError(404, "Order not found");
@@ -728,7 +753,9 @@ export const assignOrderRider = asyncHandler(async (req, res) => {
   const riderId = String(req.body?.riderId || "").trim();
   if (!riderId) throw new ApiError(400, "riderId is required");
 
-  const order = await Order.findById(req.params.id).select("store assignedRider status deliveryOtp");
+  const order = await Order.findById(req.params.id).select(
+    "store assignedRider status deliveryOtp assignmentStatus assignmentResponseDeadline assignmentAttempt"
+  );
   if (!order) throw new ApiError(404, "Order not found");
   if (["delivered", "cancelled"].includes(String(order.status || "").toLowerCase())) {
     throw new ApiError(400, "Cannot assign rider for finalized order");
@@ -741,28 +768,104 @@ export const assignOrderRider = asyncHandler(async (req, res) => {
     }
   }
 
-  const rider = await Rider.findById(riderId).select("storeId isActive name phone username");
-  if (!rider || !rider.isActive) throw new ApiError(404, "Active rider not found");
-  if (String(rider.storeId) !== String(order.store)) {
-    throw new ApiError(400, "Rider store does not match order store");
+  const currentAssignmentPending = order.assignmentStatus === "pending"
+    && order.assignmentResponseDeadline
+    && new Date(order.assignmentResponseDeadline).getTime() > Date.now();
+  if (currentAssignmentPending) {
+    throw new ApiError(409, "Wait for the rider to accept, reject, or time out before reassigning");
   }
+  if (order.assignmentStatus === "accepted" || ["out_for_delivery", "shipped"].includes(String(order.status || "").toLowerCase())) {
+    throw new ApiError(409, "This order is already accepted by a rider");
+  }
+
+  const onlineSince = new Date(Date.now() - 45000);
+  const rider = await Rider.findOne({
+    _id: riderId,
+    storeId: order.store,
+    isActive: true,
+    isOnline: true,
+    lastSeenAt: { $gte: onlineSince }
+  }).select("storeId isActive isOnline lastSeenAt name phone username");
+  if (!rider) throw new ApiError(409, "Rider is offline or not available");
 
   order.assignedRider = rider._id;
   order.assignedAt = new Date();
-  order.status = "out_for_delivery";
+  order.assignmentStatus = "pending";
+  order.assignmentResponseDeadline = new Date(Date.now() + 15000);
+  order.assignmentResponseAt = null;
+  order.assignmentAttempt = Number(order.assignmentAttempt || 0) + 1;
   order.deliveryOtp = order.deliveryOtp || generateDeliveryOtp();
   await order.save();
 
   const updated = await Order.findById(order._id)
-    .populate("assignedRider", "name phone username")
+    .populate("assignedRider", "name phone username isOnline lastSeenAt")
     .populate("store", "storeName city pincode");
 
   res.json({
-    message: "Rider assigned. Order moved to Out For Delivery.",
+    message: "Assignment request sent. Rider has 15 seconds to respond.",
     order: updated
   });
 });
 
+export const respondToOrderAssignment = asyncHandler(async (req, res) => {
+  const response = String(req.body?.response || "").trim().toLowerCase();
+  if (!["accepted", "rejected"].includes(response)) {
+    throw new ApiError(400, "Response must be accepted or rejected");
+  }
+
+  const riderId = req.rider?._id || req.user?._id;
+  const now = new Date();
+  const update = {
+    assignmentStatus: response,
+    assignmentResponseAt: now,
+    assignmentResponseDeadline: null
+  };
+  if (response === "accepted") update.status = "out_for_delivery";
+
+  const order = await Order.findOneAndUpdate(
+    {
+      _id: req.params.id,
+      assignedRider: riderId,
+      assignmentStatus: "pending",
+      assignmentResponseDeadline: { $gt: now }
+    },
+    { $set: update },
+    { new: true }
+  )
+    .populate("assignedRider", "name phone username")
+    .populate("store", "storeName city pincode");
+
+  if (order) {
+    return res.json({
+      message: response === "accepted" ? "Order accepted" : "Order rejected. Store manager will be notified.",
+      order: serializeOrderForRole(order, "rider")
+    });
+  }
+
+  const expired = await Order.findOneAndUpdate(
+    {
+      _id: req.params.id,
+      assignedRider: riderId,
+      assignmentStatus: "pending",
+      assignmentResponseDeadline: { $lte: now }
+    },
+    {
+      $set: {
+        assignmentStatus: "expired",
+        assignmentResponseAt: now,
+        assignmentResponseDeadline: null
+      }
+    },
+    { new: true }
+  );
+  if (expired) throw new ApiError(409, "The 15-second response window expired");
+
+  const existing = await Order.findById(req.params.id).select("assignedRider assignmentStatus");
+  if (!existing || String(existing.assignedRider || "") !== String(riderId)) {
+    throw new ApiError(403, "This assignment is no longer assigned to you");
+  }
+  throw new ApiError(409, "This assignment is no longer pending");
+});
 export const confirmOrderDeliveryWithOtp = asyncHandler(async (req, res) => {
   if (req.user?.role !== "rider") {
     throw new ApiError(403, "Rider access required");
@@ -783,6 +886,12 @@ export const confirmOrderDeliveryWithOtp = asyncHandler(async (req, res) => {
   const riderId = String(req.rider?._id || req.user._id || "");
   if (String(order.assignedRider?._id || order.assignedRider || "") !== riderId) {
     throw new ApiError(403, "Order is not assigned to this rider");
+  }
+  if (order.assignmentStatus === "pending") {
+    throw new ApiError(409, "Accept the assignment before confirming delivery");
+  }
+  if (order.assignmentStatus !== "accepted" && !["out_for_delivery", "shipped"].includes(String(order.status || "").toLowerCase())) {
+    throw new ApiError(409, "This order is not ready for delivery");
   }
   if (String(order.status || "").toLowerCase() === "cancelled") {
     throw new ApiError(400, "Cancelled order cannot be delivered");
@@ -933,6 +1042,9 @@ export const createCodPaymentLink = asyncHandler(async (req, res) => {
   if (req.user?.role === "rider") {
     if (String(order.assignedRider?._id || order.assignedRider || "") !== String(req.rider?._id || req.user._id)) {
       throw new ApiError(403, "Only assigned rider can generate COD payment link");
+    }
+    if (order.assignmentStatus === "pending") {
+      throw new ApiError(409, "Accept the delivery assignment before collecting payment");
     }
   }
   if (order.codPaymentLinkId && order.codPaymentLinkUrl) {

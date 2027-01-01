@@ -18,6 +18,8 @@ const toSafeRider = (rider) => ({
   phone: rider.phone,
   username: rider.username,
   isActive: rider.isActive,
+  isOnline: Boolean(rider.isOnline && rider.lastSeenAt && Date.now() - new Date(rider.lastSeenAt).getTime() <= 45000),
+  lastSeenAt: rider.lastSeenAt || null,
   storeId: rider.storeId?._id || rider.storeId,
   store: rider.storeId && rider.storeId.storeName
     ? {
@@ -61,6 +63,27 @@ export const createRider = asyncHandler(async (req, res) => {
   res.status(201).json(toSafeRider(populated));
 });
 
+export const updateMyRiderStatus = asyncHandler(async (req, res) => {
+  if (typeof req.body?.isOnline !== "boolean") throw new ApiError(400, "isOnline must be true or false");
+  const rider = await Rider.findById(req.rider?._id);
+  if (!rider || !rider.isActive) throw new ApiError(404, "Active rider not found");
+  rider.isOnline = req.body.isOnline;
+  rider.lastSeenAt = rider.isOnline ? new Date() : null;
+  await rider.save();
+  const populated = await Rider.findById(rider._id).populate("storeId", "storeName city pincode");
+  res.json(toSafeRider(populated));
+});
+
+export const riderHeartbeat = asyncHandler(async (req, res) => {
+  const rider = await Rider.findById(req.rider?._id);
+  if (!rider || !rider.isActive) throw new ApiError(404, "Active rider not found");
+  if (rider.isOnline) {
+    rider.lastSeenAt = new Date();
+    await rider.save();
+  }
+  res.json({ isOnline: Boolean(rider.isOnline) });
+});
+
 export const getRiders = asyncHandler(async (req, res) => {
   const storeId = resolveStoreScope(req, req.query.storeId || "");
   const query = {};
@@ -102,7 +125,13 @@ export const updateRider = asyncHandler(async (req, res) => {
   if (req.body.password) {
     rider.password = await bcrypt.hash(String(req.body.password), 10);
   }
-  if (req.body.isActive !== undefined) rider.isActive = Boolean(req.body.isActive);
+  if (req.body.isActive !== undefined) {
+    rider.isActive = Boolean(req.body.isActive);
+    if (!rider.isActive) {
+      rider.isOnline = false;
+      rider.lastSeenAt = null;
+    }
+  }
 
   await rider.save();
   const populated = await Rider.findById(rider._id).populate("storeId", "storeName city pincode");

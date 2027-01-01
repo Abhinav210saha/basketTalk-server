@@ -1,8 +1,10 @@
 import bcrypt from "bcryptjs";
+import crypto from "crypto";
 import User from "../models/User.js";
 import StoreManager from "../models/StoreManager.js";
 import Rider from "../models/Rider.js";
 import { signToken } from "../utils/token.js";
+import { isBrevoConfigured, sendPasswordResetEmail } from "../utils/brevoEmail.js";
 
 const normalizePhone = (value = "") => {
   const digits = value.replace(/\D/g, "");
@@ -73,6 +75,8 @@ const toSafeRider = (rider) => ({
   name: rider.name,
   phone: rider.phone,
   username: rider.username,
+  isOnline: Boolean(rider.isOnline && rider.lastSeenAt && Date.now() - new Date(rider.lastSeenAt).getTime() <= 45000),
+  lastSeenAt: rider.lastSeenAt || null,
   storeId: rider.storeId?._id || rider.storeId,
   store: rider.storeId && rider.storeId.storeName
     ? {
@@ -142,6 +146,117 @@ export const login = async (req, res) => {
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
+};
+
+
+export const requestPasswordReset = async (req, res) => {
+  const email = normalizeEmail(String(req.body?.email || ""));
+  if (!email || !isEmailFormat(email)) {
+    return res.status(400).json({ message: "Enter a valid email address" });
+  }
+  if (!isBrevoConfigured()) {
+    return res.status(503).json({ message: "Password reset email is not configured yet. Please try again later." });
+  }
+
+  const genericMessage = "If an account exists for that email, a password reset link will be sent.";
+  const user = await User.findOne({ email, role: "customer", deletedAt: null })
+    .select("+passwordResetTokenHash +passwordResetExpiresAt +passwordResetRequestedAt");
+  if (!user) return res.json({ message: genericMessage });
+
+  if (user.passwordResetRequestedAt && Date.now() - new Date(user.passwordResetRequestedAt).getTime() < 60000) {
+    return res.json({ message: genericMessage });
+  }
+
+  const token = crypto.randomBytes(32).toString("hex");
+  user.passwordResetTokenHash = crypto.createHash("sha256").update(token).digest("hex");
+  user.passwordResetExpiresAt = new Date(Date.now() + 30 * 60 * 1000);
+  user.passwordResetRequestedAt = new Date();
+  await user.save();
+
+  const resetUrl = new URL("/reset-password", process.env.CLIENT_URL || "http://localhost:5173");
+  resetUrl.searchParams.set("token", token);
+  try {
+    await sendPasswordResetEmail({ to: user.email, name: user.name, resetUrl: resetUrl.toString() });
+    return res.json({ message: genericMessage });
+  } catch (error) {
+    user.passwordResetTokenHash = "";
+    user.passwordResetExpiresAt = null;
+    user.passwordResetRequestedAt = null;
+    await user.save();
+    console.error("Password reset email could not be sent:", error.message);
+    return res.status(503).json({ message: "We could not send the reset email right now. Please try again later." });
+  }
+};
+
+export const resetPassword = async (req, res) => {
+  const token = String(req.body?.token || "").trim();
+  const password = String(req.body?.password || "");
+  if (!token || !password) return res.status(400).json({ message: "Reset link and new password are required" });
+  if (password.length < 8) return res.status(400).json({ message: "Password must be at least 8 characters" });
+
+  const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+  const user = await User.findOne({
+    passwordResetTokenHash: tokenHash,
+    passwordResetExpiresAt: { $gt: new Date() },
+    deletedAt: null,
+    role: "customer"
+  }).select("+passwordResetTokenHash +passwordResetExpiresAt +password");
+  if (!user) return res.status(400).json({ message: "This reset link is invalid or has expired. Request a new one." });
+
+  user.password = await bcrypt.hash(password, 10);
+  user.passwordResetTokenHash = "";
+  user.passwordResetExpiresAt = null;
+  user.passwordResetRequestedAt = null;
+  await user.save();
+  return res.json({ message: "Password updated. You can now log in." });
+};
+
+export const changeMyPassword = async (req, res) => {
+  if (req.user?.role !== "customer") return res.status(403).json({ message: "Customer account required" });
+  const currentPassword = String(req.body?.currentPassword || "");
+  const newPassword = String(req.body?.newPassword || "");
+  if (!currentPassword || !newPassword) return res.status(400).json({ message: "Current and new passwords are required" });
+  if (newPassword.length < 8) return res.status(400).json({ message: "New password must be at least 8 characters" });
+
+  const user = await User.findById(req.user._id);
+  if (!user || user.deletedAt) return res.status(401).json({ message: "Account not found" });
+  if (!await bcrypt.compare(currentPassword, user.password)) {
+    return res.status(400).json({ message: "Current password is incorrect" });
+  }
+  user.password = await bcrypt.hash(newPassword, 10);
+  user.passwordResetTokenHash = "";
+  user.passwordResetExpiresAt = null;
+  user.passwordResetRequestedAt = null;
+  await user.save();
+  return res.json({ message: "Password changed successfully" });
+};
+
+export const deleteMyAccount = async (req, res) => {
+  if (req.user?.role !== "customer") return res.status(403).json({ message: "Customer account required" });
+  const currentPassword = String(req.body?.password || "");
+  const confirmation = String(req.body?.confirmation || "");
+  if (!currentPassword) return res.status(400).json({ message: "Enter your current password to delete the account" });
+  if (confirmation !== "DELETE") return res.status(400).json({ message: "Type DELETE to confirm account deletion" });
+
+  const user = await User.findById(req.user._id);
+  if (!user || user.deletedAt) return res.status(401).json({ message: "Account not found" });
+  if (!await bcrypt.compare(currentPassword, user.password)) {
+    return res.status(400).json({ message: "Password is incorrect" });
+  }
+
+  // Keep historical order and rating references intact while removing identifying account data.
+  user.name = "Deleted customer";
+  user.email = `deleted-${user._id}@account.invalid`;
+  user.phone = undefined;
+  user.addresses = [];
+  user.locationPincode = "";
+  user.password = await bcrypt.hash(crypto.randomBytes(48).toString("hex"), 10);
+  user.deletedAt = new Date();
+  user.passwordResetTokenHash = "";
+  user.passwordResetExpiresAt = null;
+  user.passwordResetRequestedAt = null;
+  await user.save();
+  return res.json({ message: "Account deleted and personal details removed" });
 };
 
 export const setupAdmin = async (req, res) => {
